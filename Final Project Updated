@@ -1,0 +1,186 @@
+import requests
+import pandas as pd
+import streamlit as st
+import plotly.express as px
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+# --- Configuration and Constants ---
+API_KEY = 'eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJhYTdhODg1ZWIzNDlmNmU3NzE5Y2Y5YzM1OTZjMjlmYSIsIm5iZiI6MTc1NDU4NjAzOS44LCJzdWIiOiI2ODk0ZGJiN2M2ZWZiOTg1OTgwN2M3NDUiLCJzY29wZXMiOlsiYXBpX3JlYWQiXSwidmVyc2lvbiI6MX0.lMEQJb-83PyCY2ciHSna-vMfuqaRUmxfbu5T1sUhL4s'
+TMDB_API_URL = "https://api.themoviedb.org/3" # Base URL for the TMDB API to avoid repetition.
+GENRE_OPTIONS = { # Genre mapping for the user interface.
+    "Action": 28,
+    "Comedy": 35,
+    "Horror": 27,
+    "Science Fiction": 878,
+    "Romance": 10749,}
+
+# --- Core Functions ---
+def calculate_roi(budget, revenue):
+    """
+    Calculates the Return on Investment (ROI) as a percentage.
+
+    This function avoids division by zero by returning 0 if the budget is 0.
+    The formula used is ((Revenue - Budget) / Budget) * 100.
+
+    Args:
+        budget (int or float): The total budget of the movie.
+        revenue (int or float): The total revenue of the movie.
+
+    Returns:
+        float: The calculated ROI as a percentage.
+    """
+    if budget == 0:
+        return 0.0
+    return ((revenue - budget) / budget) * 100
+
+def fetch_movie_details(movie_id):
+    """
+    Fetches detailed information for a single movie using its ID.
+
+    This function makes a single request to the TMDB API for a specific movie's
+    details, including budget and revenue.
+
+    Args:
+        movie_id (int): The unique identifier for the movie in the TMDB database.
+
+    Returns:
+        dict or None: A dictionary containing the movie's details if the request
+                      is successful, otherwise None.
+    """
+    url = f"{TMDB_API_URL}/movie/{movie_id}"
+    headers = {
+        "accept": "application/json",
+        "Authorization": f"Bearer {API_KEY}"}
+    try:
+        response = requests.get(url, headers=headers)
+        response.raise_for_status()  # Raises an HTTPError for bad responses (4xx or 5xx)
+        return response.json()
+    except requests.exceptions.RequestException as e:
+        # This error will be visible in the console if the app is run locally, useful for debugging.
+        print(f"API Error fetching movie {movie_id}: {e}")
+        return None
+
+
+# Use Streamlit's caching to avoid re-fetching data for the same genre.
+# The cache is cleared only when the input argument (genre_id) changes.
+@st.cache_data
+def get_genre_analysis_data(genre_id):
+    """
+    Fetches, processes, and analyzes movie data for a given genre.
+
+    This function performs the main data gathering operations:
+    1. Fetches a list of popular movies for the specified genre.
+    2. Concurrently fetches detailed data for each of those movies for performance.
+    3. Filters out movies with insufficient financial data.
+    4. Calculates ROI and compiles the data into a Pandas DataFrame.
+
+    Args:
+        genre_id (int): The ID for the movie genre to analyze.
+
+    Returns:
+        pd.DataFrame or None: A DataFrame with financial analysis for the genre's
+                              movies, or None if no sufficient data could be found.
+    """
+    # 1. Fetch the initial list of popular movies for the genre.
+    discover_url = f"{TMDB_API_URL}/discover/movie?with_genres={genre_id}&sort_by=popularity.desc"
+    headers = {
+        "accept": "application/json",
+        "Authorization": f"Bearer {API_KEY}"
+    }
+
+    try:
+        movie_list_response = requests.get(discover_url, headers=headers)
+        movie_list_response.raise_for_status()
+        movie_list = movie_list_response.json().get('results', [])
+        if not movie_list:
+            return None
+    except requests.exceptions.RequestException as e:
+        st.error(f"Failed to fetch movie list from API: {e}")
+        return None
+
+    # 2. Concurrently fetch details for all movies found.
+    movie_data = []
+    movie_ids = [movie['id'] for movie in movie_list]
+
+    # Use a ThreadPoolExecutor to make API requests in parallel.
+    # This is much faster than a sequential for-loop for I/O-bound tasks.
+    with ThreadPoolExecutor(max_workers=10) as executor:
+        future_to_movie = {executor.submit(fetch_movie_details, mid): mid for mid in movie_ids}
+
+        for future in as_completed(future_to_movie):
+            details = future.result()
+            # 3. Filter and process the results as they complete.
+            # We only include movies with a reported budget and revenue over a small threshold
+            # to ensure the data is meaningful.
+            if details and details.get('budget', 0) > 1000 and details.get('revenue', 0) > 1000:
+                roi = calculate_roi(details.get('budget'), details.get('revenue'))
+                movie_data.append({
+                    "Title": details['title'],
+                    "Budget": details['budget'],
+                    "Revenue": details['revenue'],
+                    "ROI (%)": roi,
+                    "Popularity": details['popularity']
+                })
+
+    if not movie_data:
+        return None
+
+    # 4. Create and return a DataFrame.
+    return pd.DataFrame(movie_data)
+
+
+# --- Streamlit User Interface ---
+
+st.title("🎬 Movie Genre Profitability Dashboard")
+st.write("A tool for studio executives to analyze the financial performance of different movie genres.")
+
+# Sidebar for user inputs
+st.sidebar.header("Dashboard Options")
+selected_genre_name = st.sidebar.selectbox(
+    "Select a Genre to Analyze:",
+    options=list(GENRE_OPTIONS.keys())
+)
+
+if st.sidebar.button("Analyze Genre"):
+    genre_id = GENRE_OPTIONS[selected_genre_name]
+
+    # Show a spinner while the data is being fetched and processed.
+    with st.spinner(f"Fetching and analyzing data for the **{selected_genre_name}** genre..."):
+        # Call our optimized, cached function to get the data.
+        df = get_genre_analysis_data(genre_id)
+
+    # Display the results if data was successfully returned.
+    if df is not None and not df.empty:
+        st.header(f"Financial Analysis for {selected_genre_name} Movies")
+
+        # Display a key metric: Average ROI
+        average_roi = df['ROI (%)'].mean()
+        st.metric(
+            label=f"Average Return on Investment (ROI)",
+            value=f"{average_roi:.2f}%"
+        )
+
+        # Display the scatter plot
+        st.subheader("Budget vs. Revenue Analysis")
+        fig = px.scatter(
+            df,
+            x="Budget",
+            y="Revenue",
+            hover_data=["Title"],
+            title=f"Budget vs Revenue for {selected_genre_name} Movies",
+            labels={'Budget': 'Budget (in USD)', 'Revenue': 'Worldwide Revenue (in USD)'},
+            size="Popularity",  # Use popularity to size the bubbles
+            color="ROI (%)"  # Use ROI to color the bubbles
+        )
+        fig.update_traces(marker=dict(opacity=0.8))
+        st.plotly_chart(fig, use_container_width=True)
+
+        # Display the raw data in a table
+        st.subheader("Detailed Movie Data")
+        st.dataframe(df.sort_values("ROI (%)", ascending=False).reset_index(drop=True))
+
+    else:
+        # Show an error if no data could be found.
+        st.error(f"Could not find sufficient financial data for movies in the '{selected_genre_name}' genre.")
+else:
+    st.info("Select a genre from the sidebar and click 'Analyze Genre' to begin.")
